@@ -119,6 +119,9 @@
           {% if search %}<a href="{{ url_for('nominations', role=role_filter) }}" class="btn btn-outline-secondary">×</a>{% endif %}
         </div>
         <input type="hidden" name="role" value="{{ role_filter }}">
+        <button type="button" id="toggleNotNominable" class="btn btn-sm btn-outline-secondary ms-auto">
+          <i class="bi bi-eye me-1"></i><span>Mostra anche i non nominabili</span>
+        </button>
       </form>
     </div>
   </div>
@@ -129,7 +132,7 @@
   <div class="card">
     <div class="card-body p-0">
       <div class="table-responsive">
-        <table class="table table-hover mb-0 small js-sortable" id="players-table">
+        <table class="table table-hover mb-0 small js-sortable hide-not-nominable" id="players-table">
           <thead>
             <tr>
               <th style="width:50px">R</th>
@@ -149,7 +152,7 @@
             {% set is_nom = p.id in my_nom_ids %}
             {% set is_acq = p.id in acquired_ids %}
             {% set in_sess = p.id in in_session_ids %}
-            <tr class="player-row {% if is_nom %}nominated{% endif %} {% if is_acq or in_sess or p.out_of_list %}acquired{% endif %}"
+            <tr class="player-row {% if is_nom %}nominated{% endif %} {% if is_acq or in_sess or p.out_of_list %}acquired{% if not is_nom %} not-nominable{% endif %}{% endif %}"
                 id="row-{{ p.id }}">
               <td><span class="badge badge-role role-{{ p.role }}">{{ p.role }}</span></td>
               <td class="fw-semibold">{{ p.name }}</td>
@@ -349,7 +352,34 @@
 {% endblock %}
 
 {% block scripts %}
+<style>
+  #players-table.hide-not-nominable .not-nominable { display: none; }
+</style>
 <script>
+// Mostra/nasconde i giocatori che non si possono nominare (in rosa, già all'asta, fuori lista).
+// Di default sono nascosti; la scelta resta memorizzata nel browser.
+(function () {
+  const table = document.getElementById('players-table');
+  const btn = document.getElementById('toggleNotNominable');
+  if (!table || !btn) return;
+  const n = table.querySelectorAll('.not-nominable').length;
+  if (!n) { btn.style.display = 'none'; return; }
+  let show = false;
+  try { show = localStorage.getItem('nomShowAll') === '1'; } catch (e) {}
+  function apply() {
+    table.classList.toggle('hide-not-nominable', !show);
+    btn.querySelector('i').className = 'bi ' + (show ? 'bi-eye-slash' : 'bi-eye') + ' me-1';
+    btn.querySelector('span').textContent = show ? 'Nascondi i non nominabili (' + n + ')'
+                                                 : 'Mostra anche i non nominabili (' + n + ')';
+  }
+  btn.addEventListener('click', function () {
+    show = !show;
+    try { localStorage.setItem('nomShowAll', show ? '1' : '0'); } catch (e) {}
+    apply();
+  });
+  apply();
+})();
+
 const nomByRole = {{ nom_by_role | tojson }};
 const repairMax = {{ repair_max | tojson }};
 let nomTotal = {{ my_noms|length }};
