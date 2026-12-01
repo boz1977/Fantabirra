@@ -313,6 +313,10 @@ def init_db():
         db.execute("ALTER TABLE auction_sessions ADD COLUMN market_id INTEGER")
     if 'starts_at' not in scols:
         db.execute("ALTER TABLE auction_sessions ADD COLUMN starts_at TEXT")
+    pcols = [r['name'] for r in db.execute("PRAGMA table_info(players)").fetchall()]
+    if 'out_of_list' not in pcols:
+        # "Fuori lista" su leghe.fantacalcio.it: non più in Serie A, non si può acquistare
+        db.execute("ALTER TABLE players ADD COLUMN out_of_list INTEGER DEFAULT 0")
     acols = [r['name'] for r in db.execute("PRAGMA table_info(acquisitions)").fetchall()]
     if 'market_id' not in acols:
         db.execute("ALTER TABLE acquisitions ADD COLUMN market_id INTEGER")
@@ -509,7 +513,7 @@ def nominations():
     search = request.args.get('q', '').strip()
 
     sql = """
-        SELECT p.id, p.role, p.name, p.team, p.base_value,
+        SELECT p.id, p.role, p.name, p.team, p.base_value, p.out_of_list,
                COUNT(n2.id) as nom_count
         FROM players p
         LEFT JOIN nominations n2 ON n2.player_id=p.id
@@ -1083,6 +1087,9 @@ def toggle_nomination():
         execute_db("DELETE FROM nominations WHERE user_id=? AND player_id=?", [uid, pid])
         return jsonify({'action': 'removed', 'role': role, 'counts': role_counts()})
 
+    if player['out_of_list']:
+        return jsonify({'error': f'{player["name"]} è fuori lista: non si può nominare.'}), 400
+
     if _repair_mode():
         # riparazione: nomination libere senza distinzione di ruolo, solo giocatori svincolati
         if query_db("SELECT 1 FROM acquisitions WHERE player_id=?", [pid], one=True):
@@ -1132,7 +1139,7 @@ def import_nominations_from_file(file_storage, user_id):
         raise ValueError("Nessuna colonna manager trovata (es. 'Allenatore').")
 
     # indice giocatori per nome normalizzato
-    players = query_db("SELECT id, role, name FROM players")
+    players = query_db("SELECT id, role, name, out_of_list FROM players")
     by_name = {}
     for p in players:
         by_name.setdefault(_normalize_name(p['name']), p)
@@ -1159,6 +1166,9 @@ def import_nominations_from_file(file_storage, user_id):
             not_found.append(str(row[name_col]))
             continue
         role = player['role']
+        if player['out_of_list']:
+            not_found.append(f"{row[name_col]} (fuori lista)")
+            continue
         if repair:
             if player['id'] in acquired:
                 not_found.append(f"{row[name_col]} (non svincolato)")
@@ -2275,8 +2285,10 @@ def load_players():
                 base = int(row[qcol]) if qcol and pd.notna(row.get(qcol)) else 1
             except (ValueError, TypeError):
                 base = 1
-            db.execute("INSERT OR REPLACE INTO players (id,role,name,team,base_value) VALUES (?,?,?,?,?)",
-                       [pid, role, str(row['Nome']).strip(), str(row['Squadra']).strip(), max(base, 1)])
+            fl = row.get('Fuori lista') if 'Fuori lista' in df.columns else None
+            out = 1 if pd.notna(fl) and str(fl).strip() else 0
+            db.execute("INSERT OR REPLACE INTO players (id,role,name,team,base_value,out_of_list) VALUES (?,?,?,?,?,?)",
+                       [pid, role, str(row['Nome']).strip(), str(row['Squadra']).strip(), max(base, 1), out])
             new_ids.add(pid)
             count += 1
 
@@ -3671,7 +3683,7 @@ def _repair_candidates():
     return query_db("""
         SELECT p.id, p.role, p.name, p.team, p.base_value, COUNT(n.id) nom_count
         FROM players p JOIN nominations n ON n.player_id=p.id
-        WHERE p.id NOT IN (SELECT player_id FROM acquisitions)
+        WHERE p.id NOT IN (SELECT player_id FROM acquisitions) AND COALESCE(p.out_of_list, 0)=0
           AND p.id NOT IN (SELECT ai.player_id FROM auction_items ai JOIN auction_sessions s ON s.id=ai.session_id
                            WHERE s.status IN ('pending','bidding','resolving'))
         GROUP BY p.id ORDER BY nom_count DESC, p.base_value DESC, p.name""")
