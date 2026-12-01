@@ -2226,7 +2226,9 @@ def load_players():
     for hdr in (0, 1, 2):
         try:
             tmp = pd.read_excel(io.BytesIO(data), header=hdr)
-            cols = [str(c).strip() for c in tmp.columns]
+            # il listone di leghe.fantacalcio.it usa intestazioni diverse: #, R., Sq., QUOT.
+            alias = {'#': 'Id', 'R.': 'R', 'Sq.': 'Squadra', 'QUOT.': 'Qt.A'}
+            cols = [alias.get(str(c).strip(), str(c).strip()) for c in tmp.columns]
             if 'Nome' in cols and 'R' in cols and 'Squadra' in cols:
                 tmp.columns = cols
                 df = tmp
@@ -2306,9 +2308,44 @@ def load_players():
                 msg += f' {kept_departed} giocatori non più in lista sono stati mantenuti perché già nominati.'
             msg += ' Le nomination sono state conservate.'
             flash(msg, 'success')
+        if 'FantaSquadra' in df.columns and has_id:
+            _check_rosters_against_file(df)
     except Exception as e:
         flash(f'Errore durante la lettura del file: {e}', 'danger')
     return redirect(url_for('admin_players'))
+
+
+def _check_rosters_against_file(df):
+    """Il listone di leghe.fantacalcio.it dice anche a chi appartiene ogni giocatore (FantaSquadra):
+    lo confronta con le rose dell'app e segnala le differenze (gli svincolati nominabili dipendono dalle rose)."""
+    import pandas as pd
+    teams = {_norm_name(u['team_name']): u['team_name']
+             for u in query_db("SELECT team_name FROM users WHERE is_admin=0")}
+    in_file, unknown = {}, set()
+    for _, row in df.iterrows():
+        t = row.get('FantaSquadra')
+        if pd.notna(row.get('Id')) and pd.notna(t) and str(t).strip():
+            name = teams.get(_norm_name(t))
+            if name is None:
+                unknown.add(str(t).strip())
+            in_file[int(row['Id'])] = (name or str(t).strip(), str(row['Nome']).strip())
+    in_app = {r['player_id']: (r['team_name'], r['name']) for r in query_db(
+        """SELECT a.player_id, u.team_name, p.name FROM acquisitions a
+           JOIN users u ON u.id=a.user_id JOIN players p ON p.id=a.player_id""")}
+    diff = []
+    for pid in set(in_file) | set(in_app):
+        f, a = in_file.get(pid), in_app.get(pid)
+        if (f and f[0]) != (a and a[0]):
+            name = (f or a)[1]
+            diff.append(f"{name}: file {f[0] if f else 'svincolato'}, app {a[0] if a else 'svincolato'}")
+    if unknown:
+        flash('Squadre del file senza un manager con lo stesso nome: ' + ', '.join(sorted(unknown)) + '.', 'warning')
+    if diff:
+        diff.sort()
+        flash(f'Rose diverse da quelle del file per {len(diff)} giocatori: ' + '; '.join(diff[:12])
+              + ('…' if len(diff) > 12 else '') + '. Controlla le rose prima di aprire le nomination.', 'warning')
+    elif not unknown:
+        flash(f'Rose controllate: tutti i {len(in_file)} giocatori in rosa coincidono con il file.', 'success')
 
 @app.route('/admin/players/clear', methods=['POST'])
 @admin_required
