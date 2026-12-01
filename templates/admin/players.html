@@ -40,6 +40,31 @@
     </div>
   </div>
 
+  {% if roster_diff %}
+  <div class="card border-warning mb-4">
+    <div class="card-header bg-warning"><i class="bi bi-exclamation-triangle me-2"></i>Rose diverse dal listone caricato</div>
+    <div class="table-responsive">
+      <table class="table table-sm small mb-0 align-middle">
+        <thead><tr><th>Giocatore</th><th>Nel file</th><th>Nell'app</th></tr></thead>
+        <tbody>
+          {% for d in roster_diff %}
+          <tr><td class="fw-semibold">{{ d.name }}</td>
+              <td>{{ d.file_team or 'svincolato' }}{% if d.file_team %} <span class="text-muted">({{ d.file_cost }} cr.)</span>{% endif %}</td>
+              <td>{{ d.app_team or 'svincolato' }}{% if d.app_team %} <span class="text-muted">({{ d.app_price }} cr.)</span>{% endif %}</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <div class="card-footer d-flex align-items-center gap-3 flex-wrap">
+      <form method="POST" action="{{ url_for('align_rosters') }}"
+            onsubmit="return confirm('Allineare le rose al file? I budget non vengono modificati.')">
+        <button class="btn btn-warning btn-sm"><i class="bi bi-arrow-left-right me-1"></i>Allinea le rose al file</button>
+      </form>
+      <span class="small text-muted">Toglie e aggiunge i giocatori come nel file, senza toccare i budget.</span>
+    </div>
+  </div>
+  {% endif %}
+
   {% if not players %}
   <div class="card">
     <div class="card-body text-center py-5">

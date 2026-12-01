@@ -2207,7 +2207,11 @@ def cancel_acquisition(acq_id):
 def admin_players():
     players = query_db("SELECT * FROM players ORDER BY role, base_value DESC, name")
     revealed = get_setting('nominations_revealed', '0') == '1'
-    return render_template('admin/players.html', players=players, revealed=revealed)
+    try:
+        roster_diff = json.loads(get_setting('roster_diff', '') or '[]')
+    except ValueError:
+        roster_diff = []
+    return render_template('admin/players.html', players=players, revealed=revealed, roster_diff=roster_diff)
 
 @app.route('/admin/players/load', methods=['POST'])
 @admin_required
@@ -2329,35 +2333,82 @@ def load_players():
 
 def _check_rosters_against_file(df):
     """Il listone di leghe.fantacalcio.it dice anche a chi appartiene ogni giocatore (FantaSquadra):
-    lo confronta con le rose dell'app e segnala le differenze (gli svincolati nominabili dipendono dalle rose)."""
+    lo confronta con le rose dell'app e segnala le differenze (gli svincolati nominabili dipendono dalle rose).
+    Le differenze restano salvate, così l'admin può allinearle con un clic dalla pagina Giocatori."""
     import pandas as pd
-    teams = {_norm_name(u['team_name']): u['team_name']
-             for u in query_db("SELECT team_name FROM users WHERE is_admin=0")}
+    users = {_norm_name(u['team_name']): u for u in query_db("SELECT id, team_name FROM users WHERE is_admin=0")}
     in_file, unknown = {}, set()
     for _, row in df.iterrows():
         t = row.get('FantaSquadra')
         if pd.notna(row.get('Id')) and pd.notna(t) and str(t).strip():
-            name = teams.get(_norm_name(t))
-            if name is None:
+            u = users.get(_norm_name(t))
+            if u is None:
                 unknown.add(str(t).strip())
-            in_file[int(row['Id'])] = (name or str(t).strip(), str(row['Nome']).strip())
-    in_app = {r['player_id']: (r['team_name'], r['name']) for r in query_db(
-        """SELECT a.player_id, u.team_name, p.name FROM acquisitions a
-           JOIN users u ON u.id=a.user_id JOIN players p ON p.id=a.player_id""")}
+                continue
+            try:
+                cost = int(float(row.get('Costo')))
+            except (ValueError, TypeError):
+                cost = 0
+            in_file[int(row['Id'])] = {'uid': u['id'], 'team': u['team_name'], 'cost': cost}
+    in_app = {r['player_id']: r for r in query_db(
+        """SELECT a.player_id, a.user_id, a.price, u.team_name FROM acquisitions a
+           JOIN users u ON u.id=a.user_id""")}
+    names = {r['id']: r['name'] for r in query_db("SELECT id, name FROM players")}
     diff = []
     for pid in set(in_file) | set(in_app):
         f, a = in_file.get(pid), in_app.get(pid)
-        if (f and f[0]) != (a and a[0]):
-            name = (f or a)[1]
-            diff.append(f"{name}: file {f[0] if f else 'svincolato'}, app {a[0] if a else 'svincolato'}")
+        if (f and f['uid']) != (a and a['user_id']):
+            diff.append({'pid': pid, 'name': names.get(pid, str(pid)),
+                         'file_uid': f['uid'] if f else None, 'file_team': f['team'] if f else None,
+                         'file_cost': f['cost'] if f else 0,
+                         'app_team': a['team_name'] if a else None, 'app_price': a['price'] if a else 0})
+    diff.sort(key=lambda d: d['name'])
+    set_setting('roster_diff', json.dumps(diff) if diff else '')
     if unknown:
         flash('Squadre del file senza un manager con lo stesso nome: ' + ', '.join(sorted(unknown)) + '.', 'warning')
     if diff:
-        diff.sort()
-        flash(f'Rose diverse da quelle del file per {len(diff)} giocatori: ' + '; '.join(diff[:12])
-              + ('…' if len(diff) > 12 else '') + '. Controlla le rose prima di aprire le nomination.', 'warning')
+        txt = [f"{d['name']}: file {d['file_team'] or 'svincolato'}, app {d['app_team'] or 'svincolato'}" for d in diff]
+        flash(f'Rose diverse da quelle del file per {len(diff)} giocatori: ' + '; '.join(txt[:12])
+              + ('…' if len(txt) > 12 else '') + '. Puoi allinearle con il pulsante qui sotto.', 'warning')
     elif not unknown:
         flash(f'Rose controllate: tutti i {len(in_file)} giocatori in rosa coincidono con il file.', 'success')
+
+
+@app.route('/admin/rose/allinea', methods=['POST'])
+@admin_required
+def align_rosters():
+    """Porta le rose dell'app come nel listone: toglie i giocatori che nel file non sono di quella squadra
+    e aggiunge quelli che lo sono (al costo del file). I budget non vengono toccati."""
+    if query_db("SELECT 1 FROM auction_sessions WHERE status IN ('bidding','resolving')", one=True):
+        flash('Ci sono aste in corso: le rose non si possono modificare adesso.', 'danger')
+        return redirect(url_for('admin_players'))
+    try:
+        diff = json.loads(get_setting('roster_diff', '') or '[]')
+    except ValueError:
+        diff = []
+    if not diff:
+        flash('Nessuna differenza da allineare.', 'info')
+        return redirect(url_for('admin_players'))
+    db = get_db()
+    delta = {}   # squadra -> [crediti tolti, crediti aggiunti]
+    for d in diff:
+        db.execute("DELETE FROM acquisitions WHERE player_id=?", [d['pid']])
+        if d['app_team']:
+            delta.setdefault(d['app_team'], [0, 0])[0] += d['app_price']
+        if d['file_uid']:
+            db.execute("INSERT INTO acquisitions (user_id, player_id, price, session_name) VALUES (?,?,?,?)",
+                       [d['file_uid'], d['pid'], d['file_cost'], 'Allineamento listone'])
+            delta.setdefault(d['file_team'], [0, 0])[1] += d['file_cost']
+    db.execute("INSERT OR REPLACE INTO settings VALUES ('roster_diff','')")
+    db.commit()
+    db.close()
+    msg = f'Rose allineate al file: {len(diff)} giocatori sistemati. I budget non sono stati modificati.'
+    check = [f"{t} (tolti {a} cr., aggiunti {b} cr.)" for t, (a, b) in sorted(delta.items()) if a != b]
+    if check:
+        msg += ' Controlla il budget di: ' + ', '.join(check) + '.'
+    flash(msg, 'success')
+    return redirect(url_for('admin_players'))
+
 
 @app.route('/admin/players/clear', methods=['POST'])
 @admin_required
