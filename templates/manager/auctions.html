@@ -74,7 +74,7 @@
         <span class="badge bg-success ms-2">IN CORSO</span>
       </div>
       {% if s.kind == 'repair' and s.starts_at and repair and repair.now < s.starts_at %}
-      <div class="text-white small">Offerte dal {{ s.starts_at[8:10] }}/{{ s.starts_at[5:7] }} alle {{ s.starts_at[11:16] }}</div>
+      <div class="text-white small">Scadenze dal {{ s.starts_at[8:10] }}/{{ s.starts_at[5:7] }} alle {{ s.starts_at[11:16] }} · puoi già offrire</div>
       {% elif s.kind == 'repair' and s.starts_at %}
       <div class="text-white-50 small">Aperta il {{ s.starts_at[8:10] }}/{{ s.starts_at[5:7] }} alle {{ s.starts_at[11:16] }}</div>
       {% else %}

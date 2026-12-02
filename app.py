@@ -1309,9 +1309,8 @@ def auctions():
 
 
 def _repair_time_error(item):
+    # si può offrire appena il tabellone è pubblicato, anche prima della partenza: conta solo la scadenza
     now = now_str()
-    if item['starts_at'] and now < item['starts_at']:
-        return f"Le aste partono il {item['starts_at'][8:10]}/{item['starts_at'][5:7]} alle {item['starts_at'][11:16]}."
     if item['deadline'] and now >= item['deadline']:
         return 'Asta scaduta.'
     return None
