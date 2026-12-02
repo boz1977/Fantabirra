@@ -1322,6 +1322,8 @@ def _repair_place_bid(uid, item, amount):
     err = _repair_time_error(item)
     if err:
         return jsonify({'error': err}), 403
+    if not item['deadline']:
+        return jsonify({'error': 'Su questo giocatore non c\'è asta: decidi se prenderlo o lasciarlo.'}), 400
     if not query_db("SELECT 1 FROM nominations WHERE player_id=? AND user_id=?",
                     [item['player_id'], uid], one=True):
         return jsonify({'error': 'Non puoi offrire su questo giocatore: non lo hai nominato.'}), 403
@@ -3619,7 +3621,8 @@ def _repair_worst_final(conn, uid, mid, max_buy, override=None):
         JOIN auction_sessions s ON s.id=ai.session_id
         JOIN players p ON p.id=ai.player_id
         WHERE b.user_id=? AND s.kind='repair' AND s.market_id=?
-          AND (ai.status='pending' OR (ai.status='tie' AND b.amount=ai.final_price))""", [uid, mid]).fetchall():
+          AND ((ai.status='pending' AND ai.deadline IS NOT NULL)
+               OR (ai.status='tie' AND b.amount=ai.final_price))""", [uid, mid]).fetchall():
         # pareggio aperto: con la monetina si paga +1
         bids[r['id']] = (r['role'], r['amount'] + 1 if r['status'] == 'tie' else r['amount'])
     if override:
@@ -3779,7 +3782,9 @@ def repair_hub():
                    p.role, p.name, p.team, p.base_value, uw.team_name winner_name, ai.winner_id,
                    (SELECT COUNT(*) FROM nominations n WHERE n.player_id=p.id) nom_count,
                    EXISTS(SELECT 1 FROM nominations n WHERE n.player_id=p.id AND n.user_id=?) my_nom,
-                   (SELECT amount FROM bids b WHERE b.auction_item_id=ai.id AND b.user_id=?) my_bid
+                   (SELECT amount FROM bids b WHERE b.auction_item_id=ai.id AND b.user_id=?) my_bid,
+                   (SELECT u.team_name FROM nominations n JOIN users u ON u.id=n.user_id
+                    WHERE n.player_id=p.id LIMIT 1) first_nominator
             FROM auction_items ai JOIN players p ON p.id=ai.player_id
             LEFT JOIN users uw ON uw.id=ai.winner_id
             WHERE ai.session_id IN ({qm}) ORDER BY ai.deadline, ai.id""", [uid, uid] + sids)
@@ -3804,9 +3809,11 @@ def repair_hub():
         start_dt = _parse_local(request.args.get('start', '')) or _next_weekday_at(2, params['day_start'])
         start_val = start_dt.strftime('%Y-%m-%dT%H:%M')
         cands = _repair_candidates()
-        sched = _repair_schedule(start_dt, len(cands), params['interval'], params['per_slot'],
+        multi = [c for c in cands if c['nom_count'] > 1]
+        sched = _repair_schedule(start_dt, len(multi), params['interval'], params['per_slot'],
                                  params['day_start'], params['day_end'])
-        preview = [dict(c, deadline=d.strftime(TS_FMT)) for c, d in zip(cands, sched)]
+        preview = [dict(c, deadline=d.strftime(TS_FMT)) for c, d in zip(multi, sched)]
+        preview += [dict(c, deadline=None) for c in cands if c['nom_count'] == 1]
 
     # situazione del manager collegato
     me = None
@@ -3837,6 +3844,8 @@ def repair_hub():
                             'worst': _repair_worst_final(conn, u['id'], mid, params['max_buy'])})
 
     counts = {k: sum(1 for b in board if b['status'] == k) for k in ('pending', 'sold', 'tie', 'unsold')}
+    counts['singles_with_deadline'] = sum(1 for b in board if b['status'] == 'pending'
+                                          and b['deadline'] and b['nom_count'] == 1)
     return render_template('repair.html',
         is_admin=is_admin, mode=mode, mid=mid, params=params, now=now, board=board, counts=counts,
         starts_at=starts_at, sessions=sessions, preview=preview, start_val=start_val, nom_open=nom_open,
@@ -3908,22 +3917,127 @@ def repair_create_board():
         flash('Nessun giocatore nominato da mettere all\'asta.', 'warning')
         return redirect(url_for('repair_hub'))
     p = _repair_params()
-    sched = _repair_schedule(start, len(cands), p['interval'], p['per_slot'], p['day_start'], p['day_end'])
+    # i giocatori nominati da uno solo non hanno asta né scadenza: decide lui se prenderli o lasciarli
+    multi = [c for c in cands if c['nom_count'] > 1]
+    singles = [c for c in cands if c['nom_count'] == 1]
+    sched = _repair_schedule(start, len(multi), p['interval'], p['per_slot'], p['day_start'], p['day_end'])
     mid = _repair_market_id()
     db = get_db()
     sid = db.execute("""INSERT INTO auction_sessions (name, created_by, status, opened_at, kind, market_id, starts_at)
                         VALUES (?,?,'bidding',CURRENT_TIMESTAMP,'repair',?,?)""",
                      [f'Riparazione {start.strftime("%d/%m")}', session['user_id'], mid,
                       start.strftime(TS_FMT)]).lastrowid
-    for c, d in zip(cands, sched):
+    for c, d in zip(multi, sched):
         db.execute("INSERT INTO auction_items (session_id, player_id, deadline) VALUES (?,?,?)",
                    [sid, c['id'], d.strftime(TS_FMT)])
+    for c in singles:
+        db.execute("INSERT INTO auction_items (session_id, player_id, deadline) VALUES (?,?,NULL)", [sid, c['id']])
     db.execute("INSERT OR REPLACE INTO settings VALUES ('nominations_revealed','1')")
     db.commit()
     db.close()
-    flash(f'Tabellone creato: {len(cands)} aste, la prima scade il {sched[0].strftime("%d/%m alle %H:%M")}, '
-          f'l\'ultima il {sched[-1].strftime("%d/%m alle %H:%M")}.', 'success')
+    msg = f'Tabellone creato: {len(multi)} aste'
+    if sched:
+        msg += (f', la prima scade il {sched[0].strftime("%d/%m alle %H:%M")}, '
+                f'l\'ultima il {sched[-1].strftime("%d/%m alle %H:%M")}')
+    msg += f'. {len(singles)} giocatori nominati da uno solo: decide lui se prenderli o lasciarli.'
+    flash(msg, 'success')
     return redirect(url_for('repair_hub'))
+
+
+@app.route('/admin/riparazione/ricalcola', methods=['POST'])
+@admin_required
+def repair_reschedule():
+    """Toglie la scadenza ai giocatori con un solo nominatore e ridistribuisce le altre aste ancora aperte
+    sulle scadenze future, partendo dalla partenza impostata (le aste già chiuse non si toccano)."""
+    mid = _repair_market_id()
+    p = _repair_params()
+    db = get_db()
+    moved = singles = 0
+    for s_ in db.execute("SELECT * FROM auction_sessions WHERE kind='repair' AND market_id=? AND status!='revealed'",
+                         [mid]).fetchall():
+        items = db.execute("""SELECT ai.id, ai.deadline,
+                                     (SELECT COUNT(*) FROM nominations n WHERE n.player_id=ai.player_id) nom_count
+                              FROM auction_items ai WHERE ai.session_id=? AND ai.status='pending'
+                              ORDER BY ai.deadline IS NULL, ai.deadline, ai.id""", [s_['id']]).fetchall()
+        multi = [it for it in items if it['nom_count'] > 1]
+        for it in items:
+            if it['nom_count'] <= 1 and it['deadline']:
+                db.execute("UPDATE auction_items SET deadline=NULL WHERE id=?", [it['id']])
+                singles += 1
+        start = _parse_local(s_['starts_at'] or '') or now_local()
+        now = now_str()
+        slots, n, n_try = [], len(multi), len(multi) + 50
+        while n and len(slots) < n:      # scadenze sulla griglia della partenza, solo quelle future
+            slots = [d for d in _repair_schedule(start, n_try, p['interval'], p['per_slot'],
+                                                 p['day_start'], p['day_end']) if d.strftime(TS_FMT) > now]
+            n_try *= 2
+        for it, d in zip(multi, slots):
+            if it['deadline'] != d.strftime(TS_FMT):
+                db.execute("UPDATE auction_items SET deadline=? WHERE id=?", [d.strftime(TS_FMT), it['id']])
+                moved += 1
+    db.commit()
+    db.close()
+    flash(f'Scadenze ricalcolate: {singles} giocatori con un solo nominatore senza scadenza, '
+          f'{moved} aste spostate.', 'success')
+    return redirect(url_for('repair_hub'))
+
+
+@app.route('/riparazione/singola', methods=['POST'])
+@login_required
+def repair_single():
+    """Giocatore nominato da un solo manager: lo prende (alla quotazione) o lo lascia, quando vuole."""
+    back = redirect(request.form.get('next') or url_for('repair_hub'))
+    if session.get('is_admin') or not _repair_mode():
+        return back
+    uid, mid = session['user_id'], _repair_market_id()
+    iid = request.form.get('item_id', '')
+    action = request.form.get('action')
+    db = get_db()
+    it = db.execute("""SELECT ai.*, p.base_value, p.role, p.name, s.name sess_name, s.market_id
+                       FROM auction_items ai JOIN players p ON p.id=ai.player_id
+                       JOIN auction_sessions s ON s.id=ai.session_id
+                       WHERE ai.id=? AND ai.status='pending' AND ai.deadline IS NULL
+                         AND s.kind='repair' AND s.market_id=?""", [int(iid) if iid.isdigit() else 0, mid]).fetchone()
+    noms = [r['user_id'] for r in db.execute("SELECT user_id FROM nominations WHERE player_id=?",
+                                             [it['player_id'] if it else 0]).fetchall()]
+    if not it or noms != [uid]:
+        db.close()
+        flash('Decisione non disponibile per questo giocatore.', 'warning')
+        return back
+    if action == 'leave':
+        db.execute("UPDATE auction_items SET status='unsold' WHERE id=?", [it['id']])
+        _repair_finalize_session(db, it['session_id'])
+        db.commit()
+        db.close()
+        flash(f'Hai lasciato {it["name"]}: resta svincolato.', 'info')
+        return back
+    if action != 'take':
+        db.close()
+        return back
+    max_buy = _repair_params()['max_buy']
+    st = _repair_state(db, uid, mid)
+    if st['won_total'] >= max_buy:
+        db.close()
+        flash(f'Hai già fatto {max_buy} acquisti.', 'danger')
+        return back
+    if len(st['values'][it['role']]) <= st['pending'][it['role']]:
+        db.close()
+        flash(f'Non hai più giocatori da tagliare nel ruolo {it["role"]}.', 'danger')
+        return back
+    _repair_assign(db, it, uid, it['base_value'])
+    worst = _repair_worst_final(db, uid, mid, max_buy)
+    if worst < 0:
+        db.rollback()
+        db.close()
+        flash(f'Non puoi prendere {it["name"]}: con le tue offerte aperte, nel caso peggiore finiresti a '
+              f'{worst} crediti anche dopo i tagli.', 'danger')
+        return back
+    _repair_finalize_session(db, it['session_id'])
+    db.commit()
+    db.close()
+    flash(f'{it["name"]} è tuo per {it["base_value"]} crediti. Ricordati di tagliare un giocatore dello stesso ruolo.',
+          'success')
+    return back
 
 
 @app.route('/admin/riparazione/end', methods=['POST'])
@@ -3931,8 +4045,18 @@ def repair_create_board():
 def repair_end():
     mid = _repair_market_id()
     open_items = query_db("""SELECT COUNT(*) c FROM auction_items ai JOIN auction_sessions s ON s.id=ai.session_id
-                             WHERE s.kind='repair' AND s.market_id=? AND ai.status IN ('pending','tie')""",
+                             WHERE s.kind='repair' AND s.market_id=?
+                               AND (ai.status='tie' OR (ai.status='pending' AND ai.deadline IS NOT NULL))""",
                           [mid], one=True)['c']
+    undecided = query_db("""SELECT ai.id, p.name, u.team_name FROM auction_items ai
+                             JOIN auction_sessions s ON s.id=ai.session_id JOIN players p ON p.id=ai.player_id
+                             JOIN nominations n ON n.player_id=ai.player_id JOIN users u ON u.id=n.user_id
+                             WHERE s.kind='repair' AND s.market_id=? AND ai.status='pending' AND ai.deadline IS NULL""",
+                         [mid])
+    if undecided and request.form.get('force') != '1':
+        flash('Decisioni mancanti sui giocatori nominati da uno solo: '
+              + ', '.join(f"{r['name']} ({r['team_name']})" for r in undecided) + '.', 'danger')
+        return redirect(url_for('repair_hub'))
     if open_items:
         flash(f'Ci sono ancora {open_items} aste aperte o pareggi da risolvere.', 'danger')
         return redirect(url_for('repair_hub'))
@@ -3945,6 +4069,14 @@ def repair_end():
     if missing and request.form.get('force') != '1':
         flash('Tagli ancora da fare: ' + ', '.join(missing) + '.', 'danger')
         return redirect(url_for('repair_hub'))
+    if undecided:   # chiusura forzata: chi non ha deciso lascia il giocatore
+        db = get_db()
+        for r in undecided:
+            db.execute("UPDATE auction_items SET status='unsold' WHERE id=?", [r['id']])
+        for s_ in db.execute("SELECT id FROM auction_sessions WHERE kind='repair' AND market_id=?", [mid]).fetchall():
+            _repair_finalize_session(db, s_['id'])
+        db.commit()
+        db.close()
     for k, v in [('market_mode', 'main'), ('nomination_open', '0')]:
         set_setting(k, v)
     flash('Mercato di riparazione chiuso. Ora puoi esportare le rose aggiornate.', 'success')

@@ -67,6 +67,12 @@
           {% if counts.tie %}· <strong class="text-danger">{{ counts.tie }} pareggi</strong>{% endif %}</span>
         {% for s in sessions %}<a href="{{ url_for('manage_auction', session_id=s.id) }}" class="btn btn-sm btn-outline-secondary">Gestione asta</a>{% endfor %}
         {% endif %}
+        {% if counts.singles_with_deadline %}
+        <form method="POST" action="{{ url_for('repair_reschedule') }}"
+              onsubmit="return confirm('Togliere la scadenza ai {{ counts.singles_with_deadline }} giocatori nominati da uno solo e ricalcolare le scadenze delle altre aste aperte?')">
+          <button class="btn btn-sm btn-gold"><i class="bi bi-arrow-repeat me-1"></i>Ricalcola scadenze ({{ counts.singles_with_deadline }} aste a 1)</button>
+        </form>
+        {% endif %}
       </li>
       <li class="list-group-item d-flex align-items-center gap-3 flex-wrap">
         <span class="fw-bold" style="width:22px">7</span>
@@ -74,7 +80,7 @@
         {% if mode %}
         <form method="POST" action="{{ url_for('repair_end') }}" class="d-flex gap-2 align-items-center"
               onsubmit="return confirm('Chiudere il mercato di riparazione?')">
-          <label class="small text-muted"><input type="checkbox" name="force" value="1"> anche con tagli mancanti</label>
+          <label class="small text-muted"><input type="checkbox" name="force" value="1"> anche con tagli o decisioni mancanti</label>
           <button class="btn btn-sm btn-outline-danger"><i class="bi bi-flag-fill me-1"></i>Chiudi mercato</button>
         </form>
         {% endif %}
@@ -120,9 +126,10 @@
         <div class="col-12 col-md-8 d-flex gap-2 flex-wrap">
           <button class="btn btn-sm btn-outline-success"><i class="bi bi-save me-1"></i>Salva{% if mode and not sessions %} e aggiorna anteprima{% endif %}</button>
           {% if not sessions and preview %}
+          {% set n_sched = preview|selectattr('deadline')|list|length %}
           <button formaction="{{ url_for('repair_create_board') }}" class="btn btn-sm btn-gold"
-                  onclick="return confirm('Creare il tabellone con {{ preview|length }} aste? I manager possono offrire da subito.')">
-            <i class="bi bi-hammer me-1"></i>Crea tabellone ({{ preview|length }} aste)
+                  onclick="return confirm('Creare il tabellone con {{ n_sched }} aste e {{ preview|length - n_sched }} giocatori nominati da uno solo? I manager possono offrire da subito.')">
+            <i class="bi bi-hammer me-1"></i>Crea tabellone ({{ n_sched }} aste + {{ preview|length - n_sched }} a 1)
           </button>
           {% endif %}
         </div>
@@ -136,10 +143,14 @@
         {% elif not preview %}
         <div class="alert alert-info small py-2 mt-3 mb-0">Nessun giocatore nominato.</div>
         {% else %}
+        {% set sched = preview|selectattr('deadline')|list %}
         <div class="alert alert-info small py-2 mt-3">
-          Prima scadenza <strong>{{ preview[0].deadline[8:10] }}/{{ preview[0].deadline[5:7] }} {{ preview[0].deadline[11:16] }}</strong>,
-          ultima <strong>{{ preview[-1].deadline[8:10] }}/{{ preview[-1].deadline[5:7] }} {{ preview[-1].deadline[11:16] }}</strong>.
+          {% if sched %}
+          Prima scadenza <strong>{{ sched[0].deadline[8:10] }}/{{ sched[0].deadline[5:7] }} {{ sched[0].deadline[11:16] }}</strong>,
+          ultima <strong>{{ sched[-1].deadline[8:10] }}/{{ sched[-1].deadline[5:7] }} {{ sched[-1].deadline[11:16] }}</strong>.
           Se l'ultima arriva troppo tardi, riduci l'intervallo o aumenta le aste per scadenza.
+          {% endif %}
+          I giocatori nominati da uno solo non hanno asta: chi li ha nominati decide quando vuole se prenderli alla quotazione o lasciarli.
         </div>
         <div class="table-responsive" style="max-height:420px">
           <table class="table table-sm small mb-0 align-middle">
@@ -148,7 +159,7 @@
               {% for p in preview %}
               <tr>
                 <td class="text-muted">{{ loop.index }}</td>
-                <td class="text-nowrap">{{ p.deadline[8:10] }}/{{ p.deadline[5:7] }} {{ p.deadline[11:16] }}</td>
+                <td class="text-nowrap">{% if p.deadline %}{{ p.deadline[8:10] }}/{{ p.deadline[5:7] }} {{ p.deadline[11:16] }}{% else %}<span class="text-muted">a 1, nessuna</span>{% endif %}</td>
                 <td><span class="badge badge-role role-{{ p.role }}">{{ p.role }}</span></td>
                 <td class="fw-semibold">{{ p.name }}</td>
                 <td class="text-muted">{{ p.team }}</td>
@@ -268,7 +279,7 @@
         <thead><tr><th>Scadenza</th><th>R</th><th>Giocatore</th><th>Squadra</th><th class="text-end">Qt.</th>
           <th class="text-end">Nom.</th>{% if not is_admin %}<th class="text-end">Tua offerta</th>{% endif %}<th>Esito</th></tr></thead>
         <tbody>
-          {% for b in board %}
+          {% for b in board if b.deadline %}
           <tr class="{% if b.winner_id == my_id %}table-success{% elif b.my_nom %}table-warning{% endif %}">
             <td class="text-nowrap">{{ b.deadline[8:10] }}/{{ b.deadline[5:7] }} {{ b.deadline[11:16] }}
               {% if b.status == 'pending' %}<div class="text-muted countdown" data-deadline="{{ b.deadline }}" style="font-size:.7rem"></div>{% endif %}</td>
@@ -299,6 +310,49 @@
       </table>
     </div>
   </div>
+  {% set singles = board|rejectattr('deadline')|list %}
+  {% if singles %}
+  <div class="card mb-4" id="singoli">
+    <div class="card-header card-header-green"><i class="bi bi-person-check me-2"></i>Nominati da uno solo
+      <span class="small text-white-50 ms-2">nessuna asta: chi l'ha nominato decide quando vuole se prenderlo alla quotazione o lasciarlo</span></div>
+    <div class="table-responsive">
+      <table class="table table-sm table-hover small mb-0 align-middle">
+        <thead><tr><th>R</th><th>Giocatore</th><th>Squadra</th><th class="text-end">Qt.</th><th>Nominato da</th><th>Esito</th></tr></thead>
+        <tbody>
+          {% for b in singles %}
+          <tr class="{% if b.winner_id == my_id %}table-success{% elif b.my_nom and b.status == 'pending' %}table-warning{% endif %}">
+            <td><span class="badge badge-role role-{{ b.role }}">{{ b.role }}</span></td>
+            <td class="fw-semibold">{{ b.name }}</td>
+            <td class="text-muted">{{ b.team }}</td>
+            <td class="text-end">{{ b.base_value }}</td>
+            <td>{{ b.first_nominator }}</td>
+            <td>
+              {% if b.status == 'pending' %}
+                {% if b.my_nom and not is_admin %}
+                <form method="POST" action="{{ url_for('repair_single') }}" class="d-inline-flex gap-1">
+                  <input type="hidden" name="item_id" value="{{ b.id }}">
+                  <input type="hidden" name="next" value="{{ url_for('repair_hub') }}#singoli">
+                  <button name="action" value="take" class="btn btn-sm btn-success py-0"
+                          onclick="return confirm('Prendere {{ b.name }} per {{ b.base_value }} crediti?')">Prendo a {{ b.base_value }}</button>
+                  <button name="action" value="leave" class="btn btn-sm btn-outline-secondary py-0"
+                          onclick="return confirm('Lasciare {{ b.name }}? Resterà svincolato.')">Lascio</button>
+                </form>
+                {% else %}
+                <span class="badge bg-warning text-dark">da decidere</span>
+                {% endif %}
+              {% elif b.status == 'sold' %}
+                preso a {{ b.final_price }}
+              {% else %}
+                <span class="text-muted">lasciato</span>
+              {% endif %}
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+  {% endif %}
   {% elif not is_admin %}
   <div class="card mb-4"><div class="card-body text-center text-muted py-4">
     <i class="bi bi-hourglass-split fs-2 d-block mb-2"></i>
