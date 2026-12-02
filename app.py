@@ -1261,7 +1261,7 @@ def auctions():
             LEFT JOIN bids b ON b.auction_item_id=ai.id AND b.user_id=?
             LEFT JOIN users uc ON uc.id=ai.caller_id
             WHERE ai.session_id=? AND ai.status='pending'
-            ORDER BY ai.deadline,
+            ORDER BY ai.deadline IS NULL, ai.deadline,
                      CASE p.role WHEN 'P' THEN 1 WHEN 'D' THEN 2 WHEN 'C' THEN 3 ELSE 4 END,
                      nom_count DESC, p.base_value DESC, p.name
         """, [uid, uid, uid, s['id']])
