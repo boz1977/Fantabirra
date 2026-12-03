@@ -3846,6 +3846,8 @@ def repair_hub():
     counts = {k: sum(1 for b in board if b['status'] == k) for k in ('pending', 'sold', 'tie', 'unsold')}
     counts['singles_with_deadline'] = sum(1 for b in board if b['status'] == 'pending'
                                           and b['deadline'] and b['nom_count'] == 1)
+    pending_dl = [b['deadline'] for b in board if b['status'] == 'pending' and b['deadline']]
+    next_deadline = min(pending_dl) if pending_dl else None
     return render_template('repair.html',
         is_admin=is_admin, mode=mode, mid=mid, params=params, now=now, board=board, counts=counts,
         starts_at=starts_at, sessions=sessions, preview=preview, start_val=start_val, nom_open=nom_open,
@@ -3853,7 +3855,7 @@ def repair_hub():
         n_noms=query_db("SELECT COUNT(*) c FROM nominations", one=True)['c'],
         bonus_applied=bool(query_db("SELECT 1 FROM repair_bonus WHERE g_from=? AND g_to=?",
                                     [int(get_setting('rip_from', '1')), int(get_setting('rip_to', '11'))], one=True)),
-        me=me, summary=summary, my_id=uid)
+        me=me, summary=summary, my_id=uid, next_deadline=next_deadline)
 
 
 @app.route('/admin/riparazione/start', methods=['POST'])
@@ -3948,9 +3950,18 @@ def repair_create_board():
 @admin_required
 def repair_reschedule():
     """Toglie la scadenza ai giocatori con un solo nominatore e ridistribuisce le altre aste ancora aperte
-    sulle scadenze future, partendo dalla partenza impostata (le aste già chiuse non si toccano)."""
+    sulle scadenze future, partendo dalla partenza impostata (le aste già chiuse non si toccano).
+    Con `dopo` (data e ora) le aste che scadono fino a quel momento restano come sono e le successive
+    vengono ripianificate da lì, con l'intervallo indicato (es. per velocizzare il mercato)."""
     mid = _repair_market_id()
+    iv = request.form.get('interval', '').strip()
+    if iv.isdigit() and int(iv) > 0:
+        set_setting('rip_interval_min', iv)
     p = _repair_params()
+    after = _parse_local(request.form.get('dopo', ''))
+    if after and after.strftime(TS_FMT) < now_str():
+        flash('L\'ora indicata è già passata: scegli un\'asta che deve ancora scadere.', 'danger')
+        return redirect(url_for('repair_hub'))
     db = get_db()
     moved = singles = 0
     for s_ in db.execute("SELECT * FROM auction_sessions WHERE kind='repair' AND market_id=? AND status!='revealed'",
@@ -3964,21 +3975,31 @@ def repair_reschedule():
             if it['nom_count'] <= 1 and it['deadline']:
                 db.execute("UPDATE auction_items SET deadline=NULL WHERE id=?", [it['id']])
                 singles += 1
-        start = _parse_local(s_['starts_at'] or '') or now_local()
-        now = now_str()
-        slots, n, n_try = [], len(multi), len(multi) + 50
-        while n and len(slots) < n:      # scadenze sulla griglia della partenza, solo quelle future
-            slots = [d for d in _repair_schedule(start, n_try, p['interval'], p['per_slot'],
-                                                 p['day_start'], p['day_end']) if d.strftime(TS_FMT) > now]
-            n_try *= 2
+        if after:
+            # le aste fino a `dopo` restano dove sono, le altre ripartono da lì
+            limit = after.strftime(TS_FMT)
+            multi = [it for it in multi if not it['deadline'] or it['deadline'] > limit]
+            slots = _repair_schedule(after, len(multi), p['interval'], p['per_slot'], p['day_start'], p['day_end'])
+        else:
+            start = _parse_local(s_['starts_at'] or '') or now_local()
+            now = now_str()
+            slots, n, n_try = [], len(multi), len(multi) + 50
+            while n and len(slots) < n:      # scadenze sulla griglia della partenza, solo quelle future
+                slots = [d for d in _repair_schedule(start, n_try, p['interval'], p['per_slot'],
+                                                     p['day_start'], p['day_end']) if d.strftime(TS_FMT) > now]
+                n_try *= 2
         for it, d in zip(multi, slots):
             if it['deadline'] != d.strftime(TS_FMT):
                 db.execute("UPDATE auction_items SET deadline=? WHERE id=?", [d.strftime(TS_FMT), it['id']])
                 moved += 1
     db.commit()
     db.close()
-    flash(f'Scadenze ricalcolate: {singles} giocatori con un solo nominatore senza scadenza, '
-          f'{moved} aste spostate.', 'success')
+    if after:
+        flash(f'Scadenze ricalcolate: dopo le {after.strftime("%H:%M del %d/%m")} un\'asta ogni '
+              f'{p["interval"]} minuti, {moved} aste spostate.', 'success')
+    else:
+        flash(f'Scadenze ricalcolate: {singles} giocatori con un solo nominatore senza scadenza, '
+              f'{moved} aste spostate.', 'success')
     return redirect(url_for('repair_hub'))
 
 

@@ -67,6 +67,18 @@
           {% if counts.tie %}· <strong class="text-danger">{{ counts.tie }} pareggi</strong>{% endif %}</span>
         {% for s in sessions %}<a href="{{ url_for('manage_auction', session_id=s.id) }}" class="btn btn-sm btn-outline-secondary">Gestione asta</a>{% endfor %}
         {% endif %}
+        {% if next_deadline %}
+        <form method="POST" action="{{ url_for('repair_reschedule') }}" class="d-flex gap-2 align-items-center flex-wrap w-100 small"
+              onsubmit="return confirm('Ripianificare le aste che scadono dopo l\'ora indicata?')">
+          <span>Dopo l'asta delle</span>
+          <input type="datetime-local" name="dopo" class="form-control form-control-sm" style="width:auto"
+                 value="{{ next_deadline[:16]|replace(' ', 'T') }}">
+          <span>fai scadere le altre ogni</span>
+          <input type="number" name="interval" min="1" value="{{ params.interval }}" class="form-control form-control-sm" style="width:80px">
+          <span>minuti</span>
+          <button class="btn btn-sm btn-outline-success"><i class="bi bi-arrow-repeat me-1"></i>Ricalcola</button>
+        </form>
+        {% endif %}
         {% if counts.singles_with_deadline %}
         <form method="POST" action="{{ url_for('repair_reschedule') }}"
               onsubmit="return confirm('Togliere la scadenza ai {{ counts.singles_with_deadline }} giocatori nominati da uno solo e ricalcolare le scadenze delle altre aste aperte?')">
