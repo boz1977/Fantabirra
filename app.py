@@ -3817,6 +3817,7 @@ def repair_hub():
 
     # situazione del manager collegato
     me = None
+    free_buy_open = mode and get_setting('rip_free_buy', '0') == '1'
     if not is_admin and mid:
         conn, _ = _read_conn()
         st = _repair_state(conn, uid, mid)
@@ -3832,6 +3833,8 @@ def repair_hub():
                            ORDER BY c.cut_at""", [uid, mid])
         me = {'st': st, 'worst': worst, 'roster': roster, 'bought': bought, 'cuts': cuts,
               'to_cut': sum(st['pending'].values())}
+        if free_buy_open:
+            me['free'] = _repair_free_players()
 
     # riepilogo per l'admin: acquisti e tagli mancanti di ogni manager
     summary = []
@@ -3855,7 +3858,7 @@ def repair_hub():
         n_noms=query_db("SELECT COUNT(*) c FROM nominations", one=True)['c'],
         bonus_applied=bool(query_db("SELECT 1 FROM repair_bonus WHERE g_from=? AND g_to=?",
                                     [int(get_setting('rip_from', '1')), int(get_setting('rip_to', '11'))], one=True)),
-        me=me, summary=summary, my_id=uid, next_deadline=next_deadline)
+        me=me, summary=summary, my_id=uid, next_deadline=next_deadline, free_buy_open=free_buy_open)
 
 
 @app.route('/admin/riparazione/start', methods=['POST'])
@@ -4001,6 +4004,80 @@ def repair_reschedule():
         flash(f'Scadenze ricalcolate: {singles} giocatori con un solo nominatore senza scadenza, '
               f'{moved} aste spostate.', 'success')
     return redirect(url_for('repair_hub'))
+
+
+def _repair_free_players(conn=None):
+    """Svincolati acquistabili dopo le aste: non in rosa, non fuori lista, non in un'asta ancora aperta."""
+    sql = """SELECT p.id, p.role, p.name, p.team, p.base_value FROM players p
+               WHERE p.id NOT IN (SELECT player_id FROM acquisitions) AND COALESCE(p.out_of_list, 0)=0
+                 AND p.id NOT IN (SELECT ai.player_id FROM auction_items ai JOIN auction_sessions s ON s.id=ai.session_id
+                                  WHERE ai.status IN ('pending','tie'))
+               ORDER BY CASE p.role WHEN 'P' THEN 1 WHEN 'D' THEN 2 WHEN 'C' THEN 3 ELSE 4 END,
+                        p.base_value DESC, p.name"""
+    return conn.execute(sql).fetchall() if conn else query_db(sql)
+
+
+@app.route('/admin/riparazione/svincolati', methods=['POST'])
+@admin_required
+def repair_free_toggle():
+    new = '0' if get_setting('rip_free_buy', '0') == '1' else '1'
+    set_setting('rip_free_buy', new)
+    flash('Acquisto degli svincolati ' + ('APERTO: i manager possono comprare dalla pagina Riparazione.'
+                                          if new == '1' else 'chiuso.'), 'success')
+    return redirect(url_for('repair_hub'))
+
+
+@app.route('/riparazione/compra-libero', methods=['POST'])
+@login_required
+def repair_buy_free():
+    """Dopo le aste: compra uno svincolato alla quotazione e taglia subito un giocatore dello stesso ruolo."""
+    back = redirect(url_for('repair_hub') + '#svincolati')
+    if session.get('is_admin') or not _repair_mode() or get_setting('rip_free_buy', '0') != '1':
+        flash('L\'acquisto degli svincolati non è aperto.', 'warning')
+        return back
+    uid, mid = session['user_id'], _repair_market_id()
+    pid, cid = request.form.get('player_id', ''), request.form.get('cut_id', '')
+    if not pid.isdigit() or not cid.isdigit():
+        flash('Scegli il giocatore da comprare e quello da tagliare.', 'warning')
+        return back
+    db = get_db()
+    try:
+        db.execute("BEGIN IMMEDIATE")      # due manager sullo stesso giocatore: vince il primo
+        new = next((r for r in _repair_free_players(db) if r['id'] == int(pid)), None)
+        if not new:
+            flash('Giocatore non più disponibile.', 'danger')
+            return back
+        cut = db.execute("""SELECT a.*, p.role, p.base_value, p.name FROM acquisitions a JOIN players p ON p.id=a.player_id
+                             WHERE a.user_id=? AND a.player_id=? AND (a.market_id IS NULL OR a.market_id!=?)""",
+                         [uid, int(cid), mid]).fetchone()
+        if not cut or cut['role'] != new['role']:
+            flash('Devi tagliare un giocatore della tua rosa dello stesso ruolo.', 'danger')
+            return back
+        max_buy = _repair_params()['max_buy']
+        if _repair_state(db, uid, mid)['won_total'] >= max_buy:
+            flash(f'Hai già fatto {max_buy} acquisti.', 'danger')
+            return back
+        db.execute("""INSERT INTO acquisitions (user_id,player_id,price,session_name,market_id)
+                      VALUES (?,?,?,'Svincolato',?)""", [uid, new['id'], new['base_value'], mid])
+        db.execute("UPDATE users SET budget=budget-? WHERE id=?", [new['base_value'], uid])
+        db.execute("DELETE FROM acquisitions WHERE id=?", [cut['id']])
+        db.execute("UPDATE users SET budget=budget+? WHERE id=?", [cut['base_value'], uid])
+        db.execute("""INSERT INTO repair_cuts (market_id,user_id,player_id,role,value,orig_price,orig_session,orig_market)
+                      VALUES (?,?,?,?,?,?,?,?)""",
+                   [mid, uid, cut['player_id'], cut['role'], cut['base_value'], cut['price'],
+                    cut['session_name'], cut['market_id']])
+        worst = _repair_worst_final(db, uid, mid, max_buy)
+        if worst < 0:
+            flash(f'Operazione non possibile: finiresti a {worst} crediti (contando le offerte e i tagli che '
+                  'ti restano). Taglia un giocatore che vale di più o scegline uno meno caro.', 'danger')
+            return back
+        db.commit()
+        flash(f'Hai preso {new["name"]} per {new["base_value"]} crediti e tagliato {cut["name"]} '
+              f'(recuperi {cut["base_value"]}).', 'success')
+        return back
+    finally:
+        db.rollback()   # nessun effetto dopo il commit; annulla tutto se si esce prima
+        db.close()
 
 
 @app.route('/riparazione/singola', methods=['POST'])

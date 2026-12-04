@@ -90,6 +90,12 @@
         <span class="fw-bold" style="width:22px">7</span>
         <div class="flex-grow-1"><strong>Tagli e chiusura</strong> — ognuno taglia un giocatore per ogni acquisto, poi chiudi il mercato.</div>
         {% if mode %}
+        <form method="POST" action="{{ url_for('repair_free_toggle') }}" class="d-flex gap-2 align-items-center">
+          <span class="small">Acquisto svincolati:</span>
+          {% if free_buy_open %}<span class="badge bg-success">APERTO</span>{% else %}<span class="badge bg-secondary">CHIUSO</span>{% endif %}
+          <button class="btn btn-sm {% if free_buy_open %}btn-outline-secondary{% else %}btn-gold{% endif %}">
+            {% if free_buy_open %}Chiudi{% else %}Apri{% endif %}</button>
+        </form>
         <form method="POST" action="{{ url_for('repair_end') }}" class="d-flex gap-2 align-items-center"
               onsubmit="return confirm('Chiudere il mercato di riparazione?')">
           <label class="small text-muted"><input type="checkbox" name="force" value="1"> anche con tagli o decisioni mancanti</label>
@@ -253,6 +259,52 @@
       </form>
       {% endfor %}
 
+      {% if me.free is defined %}
+      <div class="border rounded p-3 my-3 bg-light" id="svincolati">
+        <h6 class="fw-bold mb-1"><i class="bi bi-cart-plus me-1 text-success"></i>Compra uno svincolato</h6>
+        {% if me.st.won_total >= params.max_buy %}
+        <div class="small text-muted">Hai già fatto {{ params.max_buy }} acquisti.</div>
+        {% else %}
+        <div class="small text-muted mb-2">Lo paghi la sua quotazione e tagli subito un tuo giocatore dello stesso ruolo,
+          recuperando la sua quotazione. Ti restano {{ params.max_buy - me.st.won_total }} acquisti. Chi arriva prima lo prende.</div>
+        <form method="POST" action="{{ url_for('repair_buy_free') }}" class="row g-2 align-items-end small" id="freeBuyForm"
+              onsubmit="return confirm('Confermi acquisto e taglio?')">
+          <div class="col-12 col-md-2">
+            <label class="form-label fw-semibold mb-1">Ruolo</label>
+            <select id="fbRole" class="form-select form-select-sm">
+              {% for r in 'PDCA' %}<option value="{{ r }}" {% if r == 'A' %}selected{% endif %}>{{ role_names[r] }}</option>{% endfor %}
+            </select>
+          </div>
+          <div class="col-12 col-md-2">
+            <label class="form-label fw-semibold mb-1">Cerca</label>
+            <input type="text" id="fbSearch" class="form-control form-control-sm" placeholder="Nome o squadra...">
+          </div>
+          <div class="col-12 col-md-3">
+            <label class="form-label fw-semibold mb-1">Compro</label>
+            <select name="player_id" id="fbPlayer" class="form-select form-select-sm" required>
+              {% for p in me.free %}
+              <option value="{{ p.id }}" data-role="{{ p.role }}" data-cost="{{ p.base_value }}"
+                      data-text="{{ (p.name ~ ' ' ~ p.team)|lower }}">{{ p.name }} ({{ p.team }}) — {{ p.base_value }} cr.</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div class="col-12 col-md-3">
+            <label class="form-label fw-semibold mb-1">Taglio</label>
+            <select name="cut_id" id="fbCut" class="form-select form-select-sm" required>
+              {% for p in me.roster %}
+              <option value="{{ p.id }}" data-role="{{ p.role }}" data-value="{{ p.base_value }}">{{ p.name }} ({{ p.team }}) — recuperi {{ p.base_value }}</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div class="col-12 col-md-2">
+            <button class="btn btn-sm btn-success w-100"><i class="bi bi-arrow-left-right me-1"></i>Compra e taglia</button>
+          </div>
+          <div class="col-12 small" id="fbRecap"></div>
+        </form>
+        {% endif %}
+      </div>
+      {% endif %}
+
       {% if me.cuts %}
       <h6 class="fw-bold mt-3">Tagliati</h6>
       <ul class="list-group list-group-flush small">
@@ -377,6 +429,37 @@
 
 {% block scripts %}
 <script>
+// Acquisto svincolati: filtra per ruolo e ricerca, mostra il saldo dopo l'operazione
+(function () {
+  const role = document.getElementById('fbRole');
+  if (!role) return;
+  const pl = document.getElementById('fbPlayer'), cut = document.getElementById('fbCut');
+  const search = document.getElementById('fbSearch'), recap = document.getElementById('fbRecap');
+  const budget = {{ me.st.budget if me else 0 }};
+  function filter(sel, test) {
+    let first = null;
+    [...sel.options].forEach(o => { const ok = test(o); o.hidden = !ok; o.disabled = !ok; if (ok && !first) first = o; });
+    if (sel.selectedOptions[0] && sel.selectedOptions[0].hidden) sel.value = first ? first.value : '';
+    if (!first) sel.value = '';
+  }
+  function update() {
+    const r = role.value, q = search.value.toLowerCase();
+    filter(pl, o => o.dataset.role === r && o.dataset.text.includes(q));
+    filter(cut, o => o.dataset.role === r);
+    const p = pl.selectedOptions[0], c = cut.selectedOptions[0];
+    if (p && c && pl.value && cut.value) {
+      const after = budget - parseInt(p.dataset.cost) + parseInt(c.dataset.value);
+      recap.innerHTML = 'Paghi <b>' + p.dataset.cost + '</b>, recuperi <b>' + c.dataset.value + '</b>: budget da ' +
+        budget + ' a <b class="' + (after < 0 ? 'text-danger' : 'text-success') + '">' + after + '</b>';
+    } else {
+      recap.textContent = pl.value ? '' : 'Nessuno svincolato trovato.';
+    }
+  }
+  [role, search].forEach(el => el.addEventListener('input', update));
+  [pl, cut].forEach(el => el.addEventListener('change', update));
+  update();
+})();
+
 // conto alla rovescia sulle scadenze, allineato all'ora del server
 (function () {
   const els = document.querySelectorAll('.countdown');
