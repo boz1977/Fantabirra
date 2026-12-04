@@ -3686,8 +3686,8 @@ def _close_repair_item(db, item_id):
         if len(tops) > 1:
             db.execute("UPDATE auction_items SET status='tie', final_price=? WHERE id=?", [top, item_id])
         else:
-            # unico offerente rimasto: si aggiudica a prezzo +1 (come all'asta iniziale)
-            price = it['base_value'] + 1 if len(valid) == 1 else top
+            # unico offerente rimasto: paga la quotazione, senza +1
+            price = it['base_value'] if len(valid) == 1 else top
             _repair_assign(db, it, tops[0]['user_id'], price)
     _repair_finalize_session(db, it['session_id'])
 
